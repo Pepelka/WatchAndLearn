@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from .normalize import phrase_norm, word_key
+from ..normalize import phrase_norm, word_key
 
 _WORD_RE = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ]+(?:['’][A-Za-zÀ-ÖØ-öø-ÿ]+)*")
 
@@ -153,6 +153,7 @@ class Token:
     is_proper: bool = False
     is_number: bool = False
     is_interj: bool = False
+    ent_type: str = ""  # spaCy named entity: PERSON / GPE / LOC / ORG / ...
 
 
 class BaseNlp:
@@ -235,7 +236,8 @@ class SpacyNlp(BaseNlp):
                 else:
                     lemma = phrase_norm(lemma_raw)
             key = word_key(norm, lemma)
-            out.append(Token(raw, norm, key, pos, is_stop, is_proper, tok.like_num, is_interj))
+            ent_type = (tok.ent_type_ or "").upper()
+            out.append(Token(raw, norm, key, pos, is_stop, is_proper, tok.like_num, is_interj, ent_type))
         return out
 
 

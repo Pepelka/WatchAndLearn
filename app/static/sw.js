@@ -1,7 +1,8 @@
-const CACHE_NAME = 'wl-shell-v2';
+const CACHE_NAME = 'wl-shell-v3';
 const SHELL = [
   '/static/app.css',
   '/static/app.js',
+  '/static/htmx.min.js',
   '/static/icon-192.png',
   '/static/icon-512.png',
   '/manifest.webmanifest',

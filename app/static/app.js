@@ -105,6 +105,20 @@
         '<label>Название (по желанию)</label><input id="imp-title" class="wide" placeholder="Из имени файла">' +
         '<div class="row" style="margin-top:10px"><button class="primary" id="imp-btn">Импортировать</button></div>' +
       '</div>' +
+      '<div class="card" id="search-card">' +
+        '<div class="row between"><strong>Найти субтитры онлайн</strong><span class="muted">TMDB + OpenSubtitles</span></div>' +
+        '<form id="search-form" hx-get="/movies/search" hx-target="#search-results" hx-swap="innerHTML" ' +
+          'hx-indicator="#search-spin" hx-trigger="submit">' +
+          '<label>Название фильма или сериала</label>' +
+          '<input id="search-q" name="q" class="wide" placeholder="Например, Inception" autocomplete="off" required>' +
+          '<div class="row" style="margin-top:8px">' +
+            '<select id="search-lang" name="lang"><option value="en">English</option><option value="es">Español</option></select>' +
+            '<button class="primary" type="submit" id="search-btn">Искать</button>' +
+            '<span id="search-spin" class="htmx-indicator muted">Поиск…</span>' +
+          '</div>' +
+        '</form>' +
+        '<div id="search-results" class="search-results"></div>' +
+      '</div>' +
       '<h2>Мои фильмы</h2><div id="movies-list"><div class="list-empty">Загрузка…</div></div>';
 
     document.getElementById('imp-btn').addEventListener('click', async () => {
@@ -123,6 +137,21 @@
         loadMovies();
       } catch (e) { toast(e.message, 4000); }
     });
+
+    // Онлайн-поиск субтитров (HTMX-фрагменты рендерит сервер: /movies/search и /movies/import-remote).
+    const searchResults = document.getElementById('search-results');
+    if (searchResults) {
+      searchResults.addEventListener('htmx:afterSwap', (ev) => {
+        const t = ev.target;
+        if (t && t.id === 'search-status' && t.textContent && t.querySelector('.badge.ok')) {
+          toast(t.textContent.trim(), 3500);
+          loadMovies();
+        }
+      });
+      searchResults.addEventListener('htmx:responseError', () => {
+        toast('Поиск недоступен: проверьте ключи TMDB_API_KEY и OPENSUBTITLES_API_KEY', 4500);
+      });
+    }
 
     async function loadMovies() {
       const box = document.getElementById('movies-list');
@@ -179,17 +208,79 @@
       '<div class="row between"><h1 id="pw-title">До просмотра</h1>' +
       '<a class="btn" href="/movies/' + movieId + '/script">Читалка</a></div>' +
       '<div class="row" id="pw-meta" style="margin-bottom:8px"></div>' +
+      '<div class="card" id="pw-filter">' +
+        '<div class="row between"><strong>Лексический фильтр</strong><span id="pw-zipf-val" class="badge pend">—</span></div>' +
+        '<input id="pw-zipf" type="range" min="3" max="5.5" step="0.1" value="4.3" class="wide zipf-range">' +
+        '<div class="row" id="pw-presets" style="margin-top:4px"></div>' +
+        '<div id="pw-funnel" class="funnel muted" style="margin-top:8px"></div>' +
+        '<div class="row" style="margin-top:8px">' +
+          '<button id="pw-know-all" type="button">Знаю всё показанное</button>' +
+          '<span class="muted">порог: чем ниже, тем больше слов; редкие слова — первыми</span>' +
+        '</div>' +
+      '</div>' +
       '<div class="card" id="pw-wrap"><div id="pw-list"><div class="list-empty">Загрузка…</div></div>' +
       '<div class="row" style="margin-top:10px"><button id="pw-more" class="hidden">Показать ещё</button></div></div>';
 
-    const state = { movie: null, items: [], total: null, hasMore: false, busy: false };
+    const state = {
+      movie: null, items: [], total: null, hasMore: false, busy: false,
+      zipf: null, lang: 'en', presets: [], filter: false, funnel: null, requestId: 0,
+    };
+
+    function applyLexicon(data) {
+      state.lang = data.language || state.lang;
+      state.zipf = data.zipf_cutoff;
+      state.presets = data.presets || [];
+      state.filter = true;
+      const slider = document.getElementById('pw-zipf');
+      slider.min = data.zipf_min != null ? data.zipf_min : 3;
+      slider.max = data.zipf_max != null ? data.zipf_max : 5.5;
+      slider.step = data.zipf_step != null ? data.zipf_step : 0.1;
+      slider.value = data.zipf_cutoff;
+      document.getElementById('pw-zipf-val').textContent = 'Zipf ≤ ' + Number(data.zipf_cutoff).toFixed(1);
+      renderPresets(data.preset);
+      if (data.funnel) { state.funnel = data.funnel; renderFunnel(); }
+    }
+    function renderPresets(activeId) {
+      const box = document.getElementById('pw-presets');
+      box.innerHTML = state.presets.map((p) =>
+        '<button type="button" class="preset' + (p.id === activeId ? ' active' : '') + '" data-preset="' + esc(p.id) + '" data-cutoff="' + esc(p.zipf_cutoff) + '">' +
+        esc(p.id) + ' <span class="muted">' + esc(p.label || '') + '</span></button>'
+      ).join('');
+    }
+    function presetById(id) {
+      return state.presets.find((p) => p.id === id) || null;
+    }
+    function renderFunnel() {
+      const el = document.getElementById('pw-funnel');
+      const f = state.funnel;
+      if (!f) { el.textContent = ''; return; }
+      const parts = [
+        'лемм в фильме: ' + f.total,
+        'знакомые (−' + f.known + ')',
+        'карточки (−' + f.cards + ')',
+        'не та часть речи (−' + f.pos + ')',
+        'имена/сущности (−' + f.proper_entity + ')',
+        'слишком частые по Zipf (−' + f.zipf + ')',
+        'осталось: ' + f.kept + ' (из них повторяются ' + f.repeated + ')',
+      ];
+      el.innerHTML = parts.map((p) => '<span class="funnel-part">' + esc(p) + '</span>').join(' → ');
+    }
 
     async function loadMovie() {
       try {
         state.movie = await api('/api/movies/' + movieId);
+        state.lang = state.movie.language;
         document.getElementById('pw-title').textContent = state.movie.title;
         renderMeta();
       } catch (e) { toast(e.message); }
+      try {
+        const lex = await api('/api/movies/' + movieId + '/lexicon');
+        applyLexicon(lex);
+      } catch (e) {
+        // Сервер без /lexicon — работаем в прежнем режиме «До просмотра».
+        state.filter = false;
+        document.getElementById('pw-filter').classList.add('hidden');
+      }
       loadPage(true);
     }
     function renderMeta() {
@@ -208,17 +299,77 @@
     async function loadPage(reset) {
       if (state.busy) return;
       state.busy = true;
+      const myReq = ++state.requestId;
       try {
         const offset = reset ? 0 : state.items.length;
-        const data = await api('/api/movies/' + movieId + '/prewatch' + qs({ offset, limit: 25 }));
+        const params = { offset, limit: 25 };
+        if (state.filter && state.zipf != null) params.zipf = state.zipf;
+        const data = await api('/api/movies/' + movieId + '/prewatch' + qs(params));
+        if (myReq !== state.requestId) { state.busy = false; return; }
         const known = new Set(state.items.map((w) => w.lemma));
         const fresh = data.items.filter((w) => !known.has(w.lemma));
         state.items = reset ? fresh : state.items.concat(fresh);
         state.total = data.total;
         state.hasMore = data.has_more;
+        if (data.funnel) { state.funnel = data.funnel; renderFunnel(); }
+        if (data.zipf_cutoff != null) {
+          document.getElementById('pw-zipf-val').textContent = 'Zipf ≤ ' + Number(data.zipf_cutoff).toFixed(1);
+        }
         renderList();
       } catch (e) { toast(e.message, 4000); }
       state.busy = false;
+    }
+    let zipfTimer = null;
+    let prefsTimer = null;
+    function setZipf(value, persist) {
+      const v = Math.round(Math.max(3, Math.min(5.5, Number(value))) * 10) / 10;
+      state.zipf = v;
+      const slider = document.getElementById('pw-zipf');
+      if (Number(slider.value) !== v) slider.value = v;
+      document.getElementById('pw-zipf-val').textContent = 'Zipf ≤ ' + v.toFixed(1);
+      const exact = state.presets.find((p) => Math.abs(Number(p.zipf_cutoff) - v) < 0.05);
+      renderPresets(exact ? exact.id : null);
+      clearTimeout(zipfTimer);
+      zipfTimer = setTimeout(() => { loadPage(true); }, 220);
+      if (persist) {
+        clearTimeout(prefsTimer);
+        prefsTimer = setTimeout(async () => {
+          try {
+            await api('/api/lexicon/prefs/' + encodeURIComponent(state.lang), { method: 'PUT', body: { zipf_cutoff: v } });
+          } catch (e) { /* настройка не критична для просмотра */ }
+        }, 500);
+      }
+    }
+    const zipfSlider = document.getElementById('pw-zipf');
+    if (zipfSlider) {
+      zipfSlider.addEventListener('input', () => setZipf(zipfSlider.value, false));
+      zipfSlider.addEventListener('change', () => setZipf(zipfSlider.value, true));
+    }
+    const presetsBox = document.getElementById('pw-presets');
+    if (presetsBox) {
+      presetsBox.addEventListener('click', (ev) => {
+        const btn = ev.target.closest('button[data-preset]');
+        if (!btn) return;
+        const p = presetById(btn.dataset.preset);
+        if (p) setZipf(p.zipf_cutoff, true);
+      });
+    }
+    const knowAllBtn = document.getElementById('pw-know-all');
+    if (knowAllBtn) {
+      knowAllBtn.addEventListener('click', async () => {
+        if (state.busy || !state.items.length) { toast('Показанных слов нет'); return; }
+        const lemmas = state.items.map((w) => w.lemma);
+        state.busy = true;
+        knowAllBtn.disabled = true;
+        try {
+          const res = await api('/api/movies/' + movieId + '/known-all', { method: 'POST', body: { lemmas } });
+          state.items = state.items.filter((w) => lemmas.indexOf(w.lemma) < 0);
+          state.busy = false;
+          toast('Отмечено известными: ' + (res.added != null ? res.added : lemmas.length));
+          await loadPage(true);
+        } catch (e) { toast(e.message, 4000); state.busy = false; }
+        knowAllBtn.disabled = false;
+      });
     }
     function renderList() {
       const list = document.getElementById('pw-list');
@@ -230,7 +381,10 @@
       list.innerHTML = state.items.map((w) =>
         '<div class="word-row" data-lemma="' + esc(w.lemma) + '">' +
           '<div class="word-main"><div class="lemma">' + esc(w.surface_top) + '</div>' +
-          '<div class="muted">' + esc(w.lemma) + ' · ' + w.frequency + '× </div></div>' +
+          '<div class="muted">' + esc(w.lemma) +
+            (w.lemma_pos ? ' · ' + esc(w.lemma_pos) : '') +
+            ' · ' + w.frequency + '×' +
+            (w.zipf != null ? ' · zipf ' + Number(w.zipf).toFixed(1) : '') + '</div></div>' +
           '<button class="primary" data-act="learn">Учить</button>' +
           '<button data-act="known">Знаю</button>' +
         '</div>').join('');

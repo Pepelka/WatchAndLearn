@@ -8,19 +8,19 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .config import Settings
-from .db import utc_now
-from .nlp import BaseNlp, Token
-from .normalize import is_single_word, phrase_norm, word_key
-from .srs import (
+from ..config import Settings
+from ..db import utc_now
+from ..nlp import BaseNlp, Token
+from ..normalize import is_single_word, phrase_norm, word_key
+from ..srs import (
     SrsCard,
     apply_rating,
     parse_utc,
     study_day_bounds_utc,
     format_utc,
 )
-from .subtitles import SubtitleError, parse_subtitles
-from .translate import DeepLClient, TranslateOutcome
+from ..subtitles import SubtitleError, parse_subtitles
+from ..translate import DeepLClient, TranslateOutcome
 
 
 class ApiError(Exception):
@@ -347,8 +347,130 @@ def prewatch_page(conn: sqlite3.Connection, movie_id: int, nlp: BaseNlp, offset:
     }
 
 
+def _bulk_known_status(conn: sqlite3.Connection, language: str, lemmas: list[str]) -> dict[str, str]:
+    """lemma → статус в known_words (`known`/`learning`) для указанных лемм."""
+    if not lemmas:
+        return {}
+    out: dict[str, str] = {}
+    # SQLite-лимит параметров — 999, бьём на пачки.
+    for i in range(0, len(lemmas), 400):
+        chunk = lemmas[i : i + 400]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"SELECT lemma, status FROM known_words WHERE language = ? AND lemma IN ({placeholders})",
+            (language, *chunk),
+        ).fetchall()
+        for r in rows:
+            out[r["lemma"]] = r["status"]
+    return out
+
+
+def prewatch_filtered_page(
+    conn: sqlite3.Connection,
+    movie_id: int,
+    nlp: BaseNlp,
+    *,
+    offset: int = 0,
+    limit: int = 25,
+    zipf_cutoff: float | None = None,
+    include_learning: bool = False,
+    zipf_fn=None,
+) -> dict:
+    """«До просмотра» с лексическим фильтром `nlp/lexical_filter.py`.
+
+    В отличие от базового `prewatch_page` (без изменений для совместимости),
+    здесь работает воронка: стоп-слова/известные/карточки → части речи →
+    имена собственные и сущности → порог Zipf; сортировка по полезности
+    (повторяющиеся в фильме и более редкие — первыми).
+    """
+    from ..nlp.lexical_filter import clamp_cutoff, filter_movie_words, get_zipf_cutoff
+
+    if limit < 20 or limit > 30:
+        limit = 25
+    offset = max(0, offset)
+    movie = conn.execute("SELECT language FROM movies WHERE id = ?", (movie_id,)).fetchone()
+    if movie is None:
+        raise ApiError(404, "movie_not_found", "Фильм не найден")
+    lang = movie["language"]
+    cutoff = get_zipf_cutoff(conn, lang) if zipf_cutoff is None else clamp_cutoff(zipf_cutoff, lang)
+    known_rows = conn.execute(
+        "SELECT lemma, status FROM known_words WHERE language = ?", (lang,)
+    ).fetchall()
+    known = {r["lemma"] for r in known_rows if include_learning or r["status"] == "known"}
+    existing = {
+        r["lemma"]
+        for r in conn.execute(
+            "SELECT lemma FROM cards WHERE language = ? AND card_type = 'word'", (lang,)
+        ).fetchall()
+    }
+    lines = conn.execute(
+        "SELECT id, seq_num, text FROM subtitle_lines WHERE movie_id = ? ORDER BY seq_num ASC",
+        (movie_id,),
+    ).fetchall()
+    result = filter_movie_words(
+        [r["text"] for r in lines],
+        lang,
+        known_words=known,
+        existing_cards=existing,
+        zipf_cutoff=cutoff,
+        analyze=nlp.analyze,
+        zipf_function=zipf_fn,
+    )
+    items_all = result.items
+    total = len(items_all)
+    page = items_all[offset : offset + limit]
+    return {
+        "items": [it.as_dict() for it in page],
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "has_more": offset + len(page) < total,
+        "language": lang,
+        "zipf_cutoff": cutoff,
+        "funnel": result.funnel.as_dict(),
+    }
+
+
+def prewatch_known_all(conn: sqlite3.Connection, movie_id: int, nlp: BaseNlp, *, entries: list[dict] | None = None) -> dict:
+    """«Знаю всё показанное»: массово добавляет леммы в `known_words` со статусом `known`.
+
+    Если `entries` переданы (`[{"lemma": ...}]`), берутся только они;
+    иначе — первая страница текущего фильтра «До просмотра».
+    """
+    from ..nlp.lexical_filter import get_zipf_cutoff
+
+    movie = conn.execute("SELECT language FROM movies WHERE id = ?", (movie_id,)).fetchone()
+    if movie is None:
+        raise ApiError(404, "movie_not_found", "Фильм не найден")
+    lang = movie["language"]
+    lemmas: list[str] = []
+    if entries is None:
+        filt = prewatch_filtered_page(conn, movie_id, nlp, offset=0, limit=25)
+        lemmas = [it["lemma"] for it in filt["items"]]
+    else:
+        for e in entries:
+            if isinstance(e, str):
+                raw = e
+            elif isinstance(e, dict):
+                raw = str(e.get("lemma") or "")
+            else:
+                raw = str(e)
+            lemma = phrase_norm(raw)
+            if lemma and lemma not in lemmas:
+                lemmas.append(lemma)
+    now = utc_now()
+    added = 0
+    for lemma in lemmas:
+        cur = conn.execute(
+            "INSERT INTO known_words (language, lemma, status, updated_at) VALUES (?, ?, 'known', ?) "
+            "ON CONFLICT(language, lemma) DO UPDATE SET status = 'known', updated_at = excluded.updated_at",
+            (lang, lemma, now),
+        )
+        added += 1
+    return {"added": added, "language": lang, "zipf_cutoff": get_zipf_cutoff(conn, lang), "known": lemmas}
+
+
 def prewatch_word_for_learn(conn: sqlite3.Connection, movie_id: int, word: str, nlp: BaseNlp) -> PrewatchWord:
-    """Находит слово «До просмотра» по word_key (или по нормализованной форме)."""
     key = phrase_norm(word)
     movie = conn.execute("SELECT language FROM movies WHERE id = ?", (movie_id,)).fetchone()
     if movie is None:

@@ -17,7 +17,19 @@ from . import pages
 from .config import Settings, get_settings
 from .db import apply_migrations, connect, transaction
 from .nlp import BaseNlp, load_nlp
+from .nlp.lexical_filter import (
+    ZIPF_MAX,
+    ZIPF_MIN,
+    ZIPF_PRESETS,
+    ZIPF_STEP,
+    clamp_cutoff,
+    get_zipf_cutoff,
+    lexicon_prefs,
+    preset_for,
+    set_zipf_cutoff,
+)
 from .normalize import phrase_norm
+from .providers.subtitles import SubtitleProvider, build_provider
 from .services import (
     ApiError,
     _fetch_card_row,
@@ -40,6 +52,8 @@ from .services import (
     list_known,
     list_movies,
     lookup_cache,
+    prewatch_filtered_page,
+    prewatch_known_all,
     prewatch_page,
     prewatch_word_for_learn,
     rate_card,
@@ -51,6 +65,7 @@ from .services import (
     update_movie,
     upsert_known,
 )
+from .services.subtitle_import import import_remote, search_movies
 from .translate import DeepLClient, TranslateOutcome
 from .tts import MAX_AUTO_ATTEMPTS, TtsError, TtsService, audio_filename, safe_filename
 
@@ -66,6 +81,7 @@ class AppState:
         nlp: BaseNlp | None = None,
         tts_engine: Any = "default",
         clock=None,
+        subtitles_provider: SubtitleProvider | None = None,
     ) -> None:
         self.settings = settings
         self.deepl = DeepLClient(settings, transport=deepl_transport)
@@ -75,6 +91,7 @@ class AppState:
         else:
             self.tts = TtsService(settings, engine=tts_engine)
         self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self.subtitles_provider: SubtitleProvider = subtitles_provider or build_provider(settings)
         # (card_id, kind) с активной фоновой генерацией — защита от дублей задач.
         self.tts_inflight: set[tuple[int, str]] = set()
 
@@ -102,10 +119,16 @@ def create_app(
     nlp: BaseNlp | None = None,
     tts_engine: Any = "default",
     clock=None,
+    subtitles_provider: SubtitleProvider | None = None,
 ) -> FastAPI:
     settings = settings or get_settings()
     wl_state = AppState(
-        settings, deepl_transport=deepl_transport, nlp=nlp, tts_engine=tts_engine, clock=clock
+        settings,
+        deepl_transport=deepl_transport,
+        nlp=nlp,
+        tts_engine=tts_engine,
+        clock=clock,
+        subtitles_provider=subtitles_provider,
     )
 
     @asynccontextmanager
@@ -318,6 +341,56 @@ def create_app(
                 )
         return JSONResponse(movie, status_code=201)
 
+    # ---------------------------------------------------- subtitle search
+    def _search_movies_payload(state: AppState, q: str, lang: str) -> dict:
+        """JSON-результат поиска кандидатов; при отсутствии ключей — 503 с `missing`."""
+        try:
+            items = search_movies(state.subtitles_provider, q, lang)
+        except ApiError as exc:
+            payload = {"error_code": exc.error_code, "detail": exc.detail}
+            if exc.error_code == "provider_not_configured":
+                payload["missing"] = exc.detail
+            raise
+        return {"query": q, "language": lang, "items": items, "total": len(items)}
+
+    @app.get("/api/movies/search")
+    def api_movies_search(request: Request, q: str = "", lang: str = "en"):
+        state = st(request)
+        if lang not in ("en", "es"):
+            raise ApiError(422, "invalid_language", "lang должен быть en или es")
+        if not (q or "").strip():
+            return {"query": "", "language": lang, "items": [], "total": 0}
+        return _search_movies_payload(state, q.strip(), lang)
+
+    @app.post("/api/movies/import-remote")
+    async def api_movies_import_remote(request: Request):
+        state = st(request)
+        try:
+            body = await request.json()
+        except Exception:
+            raise ApiError(422, "invalid_body", "Ожидается JSON с file_id, title, language")
+        if not isinstance(body, dict):
+            raise ApiError(422, "invalid_body", "Ожидается JSON с file_id, title, language")
+        try:
+            file_id = int(body.get("file_id"))
+        except (TypeError, ValueError):
+            raise ApiError(422, "invalid_file_id", "file_id должен быть целым числом")
+        language = body.get("language")
+        title = body.get("title")
+        if language not in ("en", "es"):
+            raise ApiError(422, "invalid_language", "language должен быть en или es")
+        with db_conn(state) as conn:
+            with transaction(conn):
+                movie = import_remote(
+                    conn,
+                    state.settings,
+                    state.subtitles_provider,
+                    file_id=file_id,
+                    title=str(title) if title is not None else None,
+                    language=language,
+                )
+        return JSONResponse(movie, status_code=201)
+
     @app.get("/api/movies/{movie_id}")
     def api_movie(movie_id: int, request: Request):
         with db_conn(st(request)) as conn:
@@ -344,10 +417,96 @@ def create_app(
         return Response(status_code=204)
 
     @app.get("/api/movies/{movie_id}/prewatch")
-    def api_prewatch(movie_id: int, request: Request, offset: int = 0, limit: int = 25):
+    def api_prewatch(
+        movie_id: int,
+        request: Request,
+        offset: int = 0,
+        limit: int = 25,
+        zipf: float | None = None,
+    ):
+        """Без `zipf` — прежний режим (совместимость); с `zipf` — лексический фильтр + воронка."""
         state = st(request)
         with db_conn(state) as conn:
-            return prewatch_page(conn, movie_id, state.nlp, offset=offset, limit=limit)
+            if zipf is None:
+                return prewatch_page(conn, movie_id, state.nlp, offset=offset, limit=limit)
+            try:
+                return prewatch_filtered_page(
+                    conn, movie_id, state.nlp, offset=offset, limit=limit, zipf_cutoff=zipf
+                )
+            except ValueError as exc:
+                raise ApiError(422, "invalid_zipf", str(exc)) from exc
+
+    @app.get("/api/movies/{movie_id}/lexicon")
+    def api_lexicon(movie_id: int, request: Request, zipf: float | None = None):
+        """Сводка воронки и текущие настройки порога (для UI «До просмотра»)."""
+        state = st(request)
+        with db_conn(state) as conn:
+            lang_row = conn.execute("SELECT language FROM movies WHERE id = ?", (movie_id,)).fetchone()
+            if lang_row is None:
+                raise ApiError(404, "movie_not_found", "Фильм не найден")
+            lang = lang_row["language"]
+            if zipf is not None:
+                cutoff = clamp_cutoff(zipf, lang)
+            else:
+                cutoff = get_zipf_cutoff(conn, lang)
+            res = prewatch_filtered_page(conn, movie_id, state.nlp, offset=0, limit=25, zipf_cutoff=cutoff)
+            return {
+                "language": lang,
+                "zipf_cutoff": cutoff,
+                "zipf_min": ZIPF_MIN,
+                "zipf_max": ZIPF_MAX,
+                "zipf_step": ZIPF_STEP,
+                "presets": ZIPF_PRESETS,
+                "preset": preset_for(cutoff, lang),
+                "default_zipf_cutoff": {"en": 4.3, "es": 4.6}.get(lang, 4.3),
+                "funnel": res["funnel"],
+                "total": res["total"],
+                "prefs": lexicon_prefs(conn),
+                "items": res["items"][:10],
+            }
+
+    @app.put("/api/lexicon/prefs/{language}")
+    async def api_set_lexicon_prefs(language: str, request: Request):
+        """Сохраняет порог Zipf языка в `user_lexicon_prefs`."""
+        state = st(request)
+        if language not in ("en", "es"):
+            raise ApiError(422, "invalid_language", "language должен быть en или es")
+        body = await request.json()
+        raw = body.get("zipf_cutoff", body.get("zipf"))
+        if raw is None:
+            raise ApiError(422, "missing_zipf_cutoff", "Нужен zipf_cutoff")
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            raise ApiError(422, "invalid_zipf", "zipf_cutoff должен быть числом")
+        with db_conn(state) as conn:
+            with transaction(conn):
+                stored = set_zipf_cutoff(conn, language, value)
+            prefs = lexicon_prefs(conn)
+        return {
+            "language": language,
+            "zipf_cutoff": stored,
+            "preset": preset_for(stored, language),
+            "prefs": prefs,
+        }
+
+    @app.post("/api/movies/{movie_id}/known-all")
+    async def api_prewatch_known_all(movie_id: int, request: Request):
+        """«Знаю всё показанное»: массив лемм (или пустое тело — первая страница фильтра)."""
+        state = st(request)
+        try:
+            body = await request.json()
+        except Exception:
+            body = None
+        entries = None
+        if isinstance(body, dict):
+            entries = body.get("lemmas", body.get("entries"))
+        elif isinstance(body, list):
+            entries = body
+        with db_conn(state) as conn:
+            with transaction(conn):
+                res = prewatch_known_all(conn, movie_id, state.nlp, entries=entries)
+        return res
 
     @app.post("/api/movies/{movie_id}/words/{lemma:path}/known")
     def api_word_known(movie_id: int, lemma: str, request: Request):
@@ -677,6 +836,89 @@ def create_app(
     @app.get("/movies", response_class=HTMLResponse)
     def movies_page(request: Request):
         return page("movies", "Фильмы", request)
+
+    @app.get("/movies/search")
+    def movies_search(request: Request, q: str = "", lang: str = "en"):
+        """HTMX-фрагмент (HX-Request) или JSON со списком кандидатов из TMDB+OpenSubtitles."""
+        state = st(request)
+        q = (q or "").strip()
+        if lang not in ("en", "es"):
+            lang = "en"
+        is_hx = request.headers.get("HX-Request") == "true"
+        error: str | None = None
+        missing: str | None = None
+        items: list[dict] = []
+        if q:
+            try:
+                items = search_movies(state.subtitles_provider, q, lang)
+            except ApiError as exc:
+                if not is_hx:
+                    payload: dict = {"error_code": exc.error_code, "detail": exc.detail}
+                    if exc.error_code == "provider_not_configured":
+                        payload["missing"] = exc.detail
+                    return JSONResponse(payload, status_code=exc.status_code)
+                error = exc.error_code
+                if exc.error_code == "provider_not_configured":
+                    missing = exc.detail
+        elif is_hx:
+            return HTMLResponse('<div class="list-empty">Введите название фильма или сериала</div>')
+        if is_hx:
+            return HTMLResponse(pages.render_search_results(items, q=q, lang=lang, error=error, missing=missing))
+        return {"query": q, "language": lang, "items": items, "total": len(items)}
+
+    @app.post("/movies/import-remote")
+    async def movies_import_remote(
+        request: Request,
+        file_id: str | None = Form(None),
+        title: str | None = Form(None),
+        language: str | None = Form(None),
+    ):
+        """HTMX-фрагмент (HX-Request) или JSON: скачивает `file_id` и сохраняет фильм."""
+        state = st(request)
+        is_hx = request.headers.get("HX-Request") == "true"
+        content_type = (request.headers.get("content-type") or "").lower()
+        if file_id is None and "json" in content_type:
+            try:
+                body = await request.json()
+            except Exception:
+                body = None
+            if isinstance(body, dict):
+                file_id = body.get("file_id")
+                title = body.get("title")
+                language = body.get("language")
+        try:
+            file_id_int = int(str(file_id)) if file_id is not None else 0
+        except (TypeError, ValueError):
+            file_id_int = 0
+        if file_id_int <= 0:
+            err = ApiError(422, "invalid_file_id", "file_id должен быть целым числом")
+            if is_hx:
+                return HTMLResponse(pages.render_import_remote_result(error=err.detail))
+            return JSONResponse({"error_code": err.error_code, "detail": err.detail}, status_code=err.status_code)
+        if language not in ("en", "es"):
+            err = ApiError(422, "invalid_language", "language должен быть en или es")
+            if is_hx:
+                return HTMLResponse(pages.render_import_remote_result(error=err.detail))
+            return JSONResponse({"error_code": err.error_code, "detail": err.detail}, status_code=err.status_code)
+        try:
+            with db_conn(state) as conn:
+                with transaction(conn):
+                    movie = import_remote(
+                        conn,
+                        state.settings,
+                        state.subtitles_provider,
+                        file_id=file_id_int,
+                        title=str(title) if title is not None else None,
+                        language=language,
+                    )
+        except ApiError as exc:
+            if is_hx:
+                # htmx 2 не делает swap при 4xx/5xx — отдаём фрагмент с 200.
+                return HTMLResponse(pages.render_import_remote_result(error=exc.error_code, detail=exc.detail))
+            return JSONResponse({"error_code": exc.error_code, "detail": exc.detail}, status_code=exc.status_code)
+        if is_hx:
+            return HTMLResponse(pages.render_import_remote_result(movie))
+        return JSONResponse(movie, status_code=201)
 
     @app.get("/movies/{movie_id}", response_class=HTMLResponse)
     def movie_page(movie_id: int, request: Request):

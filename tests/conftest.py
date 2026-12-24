@@ -60,6 +60,8 @@ def make_env(tmp_path):
         clock = overrides.pop("clock", None) or FakeClock()
         tts_engine = overrides.pop("tts_engine", None)
         deepl_transport = overrides.pop("deepl_transport", None)
+        subtitles_provider = overrides.pop("subtitles_provider", None)
+        nlp = overrides.pop("nlp", None)
         settings_kwargs = dict(
             app_tz="UTC",
             target_lang="ru",
@@ -78,9 +80,10 @@ def make_env(tmp_path):
         app = create_app(
             settings,
             deepl_transport=deepl_transport,
-            nlp=HeuristicNlp(),
+            nlp=nlp or HeuristicNlp(),
             tts_engine=tts_engine,
             clock=clock,
+            subtitles_provider=subtitles_provider,
         )
         client = TestClient(app)
         client.__enter__()  # постоянный event loop для фоновых TTS-задач

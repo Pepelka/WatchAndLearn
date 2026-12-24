@@ -39,6 +39,9 @@ class Settings:
     tts_enabled: bool = True
     db_path: str = "data/db/app.sqlite3"
     audio_dir: str = "data/audio"
+    tmdb_api_key: str | None = None
+    opensubtitles_api_key: str | None = None
+    opensubtitles_user_agent: str | None = "WatchAndLearn v1.4"
 
     @property
     def tz(self) -> ZoneInfo:
@@ -50,6 +53,18 @@ class Settings:
     @property
     def deepl_key(self) -> str:
         return (self.deepl_api_key or "").strip()
+
+    @property
+    def tmdb_key(self) -> str:
+        return (self.tmdb_api_key or "").strip()
+
+    @property
+    def opensubtitles_key(self) -> str:
+        return (self.opensubtitles_api_key or "").strip()
+
+    @property
+    def opensubtitles_ua(self) -> str:
+        return (self.opensubtitles_user_agent or "").strip() or "WatchAndLearn v1.4"
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -73,6 +88,9 @@ def get_settings() -> Settings:
         tts_enabled=_env_bool("TTS_ENABLED", True),
         db_path=os.environ.get("DB_PATH", "data/db/app.sqlite3"),
         audio_dir=os.environ.get("AUDIO_DIR", "data/audio"),
+        tmdb_api_key=os.environ.get("TMDB_API_KEY") or None,
+        opensubtitles_api_key=os.environ.get("OPENSUBTITLES_API_KEY") or None,
+        opensubtitles_user_agent=os.environ.get("OPENSUBTITLES_USER_AGENT") or "WatchAndLearn v1.4",
     )
 
 

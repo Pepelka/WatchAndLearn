@@ -4,8 +4,9 @@
 
 ## Возможности
 
-- **Импорт фильмов:** `.srt` / `.vtt`, автоопределение кодировки (`utf-8-sig` → `charset-normalizer` → `cp1252`), очистка SDH, разбиение многорепличных реплик, безопасная склейка, дедупликация по `file_hash`, лимит размера.
-- **«До просмотра»:** частотные леммы фильма без `PROPN`/стоп-слов/известных слов, порции по 25, кнопки «Знаю» / «Учить» (карточка создаётся даже при недоступном DeepL), контекст непросмотренного фильма скрыт.
+- **Импорт фильмов:** `.srt` / `.vtt` (включая `.srt` из OpenSubtitles), автоопределение кодировки (`utf-8-sig` → `charset-normalizer` → `cp1252`), очистка SDH, разбиение многорепличных реплик, безопасная склейка, дедупликация по `file_hash`, лимит размера.
+- **Поиск субтитров:** название → TMDB (поиск, `imdb_id`) → OpenSubtitles REST API v1 (`GET /subtitles` с фильтром `hearing_impaired`/`machine_translated` и сортировкой по `download_count`, `POST /download` → `.srt`), импорт в один клик; блок поиска на странице «Фильмы» рядом с ручной загрузкой.
+- **«До просмотра»:** лексический фильтр под уровень B2+ (`app/nlp/lexical_filter.py`): воронка стоп-слова/известные/карточки → части речи (`NOUN`/`VERB`/`ADJ`/`ADV`) → без `PROPN` и `PERSON`/`GPE`/`LOC`/`ORG` → порог `zipf < cutoff` (по умолчанию en 4.3, es 4.6; `user_lexicon_prefs`), сортировка «повторяющиеся в фильме → более редкие», слайдер Zipf 3.0–5.5 (шаг 0.1), пресеты B1/B2/C1, воронка и кнопка «Знаю всё показанное»; порции по 25, кнопки «Знаю» / «Учить», контекст непросмотренного фильма скрыт.
 - **Читалка:** тап по слову, выбор диапазона фразы вторым тапом, перевод строки целиком, «В карточки», `window.getSelection()` на ПК.
 - **Карточки:** одна карточка на слово (`lemma`) или фразу (`phrase_norm`), ручная правка перевода, доперевод `pending`/`error`, сброс прогресса, «Уже знаю», удаление с сохранением статистики; словарь `known_words`.
 - **Повторение:** SRS по таблице §1.8 (learning steps 1/5/10 мин, `due_after_days` с границей 04:00 по `APP_TZ`), лимит `MAX_NEW_PER_DAY` на язык, оптимистичная блокировка `state` + `revision` (409 `stale_card` / `new_limit_reached`), экран «следующая через N мин» и «Показать досрочно» только для `<= 30 мин`.
@@ -42,8 +43,18 @@ Copy-Item .env.example .env   # отредактируйте APP_TZ, DEEPL_API_K
 | `MAX_UPLOAD_MB` | `5` | Лимит размера субтитров |
 | `TTS_VOICE_EN` / `TTS_VOICE_ES` | `en-US-AriaNeural` / `es-ES-ElviraNeural` | Голоса edge-tts |
 | `TTS_ENABLED` | `1` | `0`/`false` — отключить TTS |
+| `OPENSUBTITLES_USER_AGENT` | `WatchAndLearn v1.4` | User-Agent для OpenSubtitles REST API v1 |
+| `TMDB_API_KEY` | — | Ключ TMDB API v3 (поиск фильмов и `imdb_id`); пусто — онлайн-поиск отключён |
+| `OPENSUBTITLES_API_KEY` | — | Ключ OpenSubtitles REST API v1; пусто — онлайн-поиск отключён |
 | `DB_PATH` | `data/db/app.sqlite3` | Файл SQLite |
 | `AUDIO_DIR` | `data/audio` | Каталог `.mp3` |
+
+> Онлайн-поиск работает только при заданных `TMDB_API_KEY` и `OPENSUBTITLES_API_KEY`; без них роуты возвращают `provider_not_configured`, а UI показывает подсказку.
+
+## Поиск субтитров и лексический фильтр
+
+- **Поиск:** `GET /api/movies/search?q=...&lang=en|es` → кандидаты (`file_id`, `title`, `language`, `release`, `download_count`, `year`…); `POST /api/movies/import-remote` с `{file_id, title, language}` скачивает `.srt` и импортирует его штатным парсером с дедупликацией по `file_hash`. В UI те же действия — HTMX-фрагменты `GET /movies/search` и `POST /movies/import-remote` (без `HX-Request` отвечают JSON с настоящими HTTP-кодами).
+- **Фильтр «До просмотра»:** `GET /api/movies/{id}/prewatch?zipf=...` (с параметром — фильтр и `funnel`, без — прежний ответ), `GET /api/movies/{id}/lexicon`, `PUT /api/lexicon/prefs/{language}` (клэмп 3.0–5.5 с шагом 0.1), `POST /api/movies/{id}/known-all` (`{lemmas:[...]}` или пустое тело — первая страница фильтра). Воронка: стоп-слова → известные/карточки → части речи (`NOUN`/`VERB`/`ADJ`/`ADV`) → `PROPN` и сущности `PERSON`/`GPE`/`LOC`/`ORG` → порог Zipf (`zipf >= cutoff` отсекается); сортировка: сначала `frequency >= 2`, затем более редкие.
 
 ## Тесты
 
@@ -52,7 +63,9 @@ $env:PYTHONIOENCODING="utf-8"
 .\.venv\bin\python.exe -m pytest -q
 ```
 
-Покрытие соответствует §5 `mvp.md`: `test_subtitles_norm.py` (парсер, `phrase_norm`, идентичность карточек), `test_srs.py` (матрица SRS, 04:00, `round_half_up`), `test_api_cards.py` (импорт, prewatch, карточки, словарь), `test_translate.py` и `test_api_translate.py` (DeepL, кеш, квота, API), `test_tts_audio.py` (TTS, лимит попыток, lock, безопасность аудио), `test_session_stats.py` (очередь, 409, лимит на язык, early, статистика), `test_pwa_ops.py` (манифест/иконки, healthz, очистка `.mp3`).
+Покрытие соответствует §5 `mvp.md`: `test_subtitles_norm.py` (парсер, `phrase_norm`, идентичность карточек), `test_srs.py` (матрица SRS, 04:00, `round_half_up`), `test_api_cards.py` (импорт, prewatch, карточки, словарь), `test_translate.py` и `test_api_translate.py` (DeepL, кеш, квота, API), `test_tts_audio.py` (TTS, лимит попыток, lock, безопасность аудио), `test_session_stats.py` (очередь, 409, лимит на язык, early, статистика), `test_pwa_ops.py` (манифест/иконки, healthz, очистка `.mp3`), `test_subtitles_provider.py` (TMDB/OpenSubtitles на mock `httpx`), `test_lexical_filter.py` (воронка, пороги, сортировка, prefs), `test_api_lexicon.py` (поиск/импорт субтитров, `/lexicon`, `PUT /api/lexicon/prefs/{language}`, «Знаю всё показанное», HTMX-фрагменты).
+
+`spacy` и `wordfreq` — опциональные зависимости: если установлены (`pip install spacy wordfreq` + модели `en_core_web_sm`/`es_core_news_sm`), используются `SpacyNlp` и `zipf_frequency`; иначе работают детерминированные `HeuristicNlp` и встроенные таблицы Zipf (EN/ES).
 
 ## Docker + Tailscale (этап 4)
 
@@ -117,18 +130,23 @@ python scripts/make_icons.py
 ```
 app/
   main.py            FastAPI-эндпоинты (§4), TTS-оркестрация, раздача страниц/аудио
-  services.py        бизнес-логика: фильмы, prewatch, карточки, очередь, оценка, статистика
+  services/          бизнес-логика: фильмы, prewatch, карточки, очередь, оценка, статистика, импорт субтитров
+    subtitle_import.py  поиск (TMDB+OpenSubtitles) и импорт удалённых субтитров
+  providers/
+    subtitles.py     SubtitleProvider: TmdbClient, OpenSubtitlesClient, фильтрация кандидатов, ProviderError
   subtitles.py       парсер и склейка .srt/.vtt
   normalize.py       phrase_norm, нормализация слов
-  nlp.py             spaCy-обёртка (en/es) + детерминированный fallback HeuristicNlp
+  nlp/               spaCy-обёртка (en/es) + детерминированный fallback HeuristicNlp
+    lexical_filter.py  фильтр «До просмотра»: воронка, пороги Zipf, пресеты, user_lexicon_prefs
   srs.py             таблица переходов SRS, due_after_days, учебный день 04:00
   translate.py       DeepLClient: translate, get_usage, кеш квоты, флаги
   tts.py             TtsService: edge-tts, retry/backoff, per-hash asyncio.Lock, spawn
   db.py              SQLite-подключение (WAL, foreign_keys, busy_timeout), .sql-миграции
   config.py          Settings из env/.env
-  pages.py           HTML-оболочка страниц
+  pages.py           HTML-оболочка страниц + HTMX-фрагменты поиска/импорта
   migrations/001_init.sql  схема §3
-  static/            app.css, app.js, sw.js, icon-192.png, icon-512.png
+  migrations/002_lexicon_prefs.sql  таблица user_lexicon_prefs (порог Zipf по языкам)
+  static/            app.css, app.js, htmx.min.js, sw.js, icon-192.png, icon-512.png
 scripts/
   backup.sh          бэкап БД + аудио
   cleanup_audio.py   очистка осиротевших .mp3 (dry-run по умолчанию)
@@ -138,6 +156,6 @@ tests/               pytest-набор (§5)
 
 ## Замечания
 
-- `spaCy` в этом окружении не устанавливался (нет wheels/совместимой сборки), поэтому по умолчанию работает `HeuristicNlp` — детерминированные правила лемматизации EN/ES, покрывающие §1.3 (EN-сокращения как отдельные `lemma`, ES-клитики как fallback, фильтр стоп-слов/`PROPN` по эвристикам). Если поставить `spacy` и модели `en_core_web_sm`/`es_core_news_sm`, `app/nlp.py` (`load_nlp()`) использует их автоматически, с откатом на `HeuristicNlp` при их отсутствии.
+- `spaCy` в этом окружении не устанавливался (нет wheels/совместимой сборки), поэтому по умолчанию работает `HeuristicNlp` — детерминированные правила лемматизации EN/ES, покрывающие §1.3 (EN-сокращения как отдельные `lemma`, ES-клитики как fallback, фильтр стоп-слов/`PROPN` по эвристикам). Если поставить `spacy` и модели `en_core_web_sm`/`es_core_news_sm`, `app/nlp/__init__.py` (`load_nlp()`) использует их автоматически, с откатом на `HeuristicNlp` при их отсутствии. `wordfreq` аналогично опционален: без него частотность Zipf берётся из встроенных таблиц.
 - SQLite-миграции — нумерованные `app/migrations/NNN_*.sql`, применяются при создании приложения (`apply_migrations`) с записью в `schema_migrations`; каждое новое соединение включает `foreign_keys = ON`, `busy_timeout = 30000`, а файл БД переводится в `WAL`.
 - `review_logs` сохраняются при сбросе прогресса, удалении карточек и фильмов (`ON DELETE SET NULL`).
