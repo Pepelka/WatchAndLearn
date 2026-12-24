@@ -1,4 +1,4 @@
-"""Тесты эксплуатации: PWA-манифест/иконки, очистка осиротевших .mp3, /healthz."""
+"""Тесты эксплуатации: PWA-манифест/иконки, очистка осиротевших .mp3, /healthz, обновление SW."""
 from __future__ import annotations
 
 import sqlite3
@@ -25,6 +25,33 @@ def test_manifest_lists_icons_and_icons_are_served(env):
     # страница подключает манифест и иконку
     html = c.get("/movies").text
     assert 'rel="manifest"' in html and "icon-192.png" in html and "apple-touch-icon" in html
+
+
+def test_service_worker_and_static_revalidate_for_updates(env):
+    """Обновления интерфейса не должны застревать в кеше SW/HTTP."""
+    c = env.client
+    sw = c.get("/sw.js")
+    assert sw.status_code == 200
+    assert sw.headers["content-type"].startswith("application/javascript")
+    assert "no-store" in sw.headers["cache-control"]
+    assert "wl-shell-v" in sw.text
+    # Статика доставляется сеть-первым: кеш — только офлайн-фолбэк, а не основной источник.
+    assert "fetch(req)" in sw.text
+    assert sw.text.index("fetch(req)") < sw.text.index("caches.match(req)")
+    # HTTP-кеш не должен «приклеивать» старые app.js/app.css.
+    for path in ("/static/app.js", "/static/app.css", "/static/htmx.min.js"):
+        r = c.get(path)
+        assert r.status_code == 200
+        assert r.headers["cache-control"] == "no-cache"
+        assert r.headers.get("etag")
+    # Повторный запрос с ETag — 304, заголовок кеширования сохраняется.
+    js = c.get("/static/app.js")
+    r304 = c.get("/static/app.js", headers={"If-None-Match": js.headers["etag"]})
+    assert r304.status_code == 304
+    assert r304.headers["cache-control"] == "no-cache"
+    # Регистрация SW проверяет обновление и перезагружает вкладку при смене контроллера.
+    app_js = c.get("/static/app.js").text
+    assert "updateViaCache" in app_js and "controllerchange" in app_js
 
 
 def test_healthz_ok(env):

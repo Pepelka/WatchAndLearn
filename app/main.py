@@ -957,9 +957,22 @@ def create_app(
 
     @app.get("/sw.js", include_in_schema=False)
     def service_worker():
-        return FileResponse(str(STATIC_DIR / "sw.js"), media_type="application/javascript")
+        # Браузер должен проверять обновление SW при каждой загрузке, а не держать копию в HTTP-кеше.
+        return FileResponse(
+            str(STATIC_DIR / "sw.js"),
+            media_type="application/javascript",
+            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+        )
 
-    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+    class _NoCacheStaticFiles(StaticFiles):
+        """Статика без жёсткого HTTP-кеша: браузер ревалидирует по ETag/Last-Modified."""
+
+        def file_response(self, *args, **kwargs):
+            response = super().file_response(*args, **kwargs)
+            response.headers["Cache-Control"] = "no-cache"
+            return response
+
+    app.mount("/static", _NoCacheStaticFiles(directory=str(STATIC_DIR)), name="static")
     return app
 
 

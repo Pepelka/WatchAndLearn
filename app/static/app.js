@@ -979,7 +979,20 @@
 
   // ================================================================== INIT
   if ('serviceWorker' in navigator) {
-    window.addEventListener('load', () => { navigator.serviceWorker.register('/sw.js').catch(() => {}); });
+    const hadController = !!navigator.serviceWorker.controller;
+    // Новый SW взял управление — перезагружаем открытую вкладку, чтобы подхватить свежие app.js/app.css.
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!hadController) return;
+      if (window.__wlSwReloading) return;
+      window.__wlSwReloading = true;
+      window.location.reload();
+    });
+    window.addEventListener('load', () => {
+      navigator.serviceWorker
+        .register('/sw.js', { updateViaCache: 'none' })
+        .then((reg) => reg.update().catch(() => {}))
+        .catch(() => {});
+    });
   }
   const init = { movies: initMovies, prewatch: initPrewatch, reader: initReader, cards: initCards, review: initReview, stats: initStats }[page];
   if (init) init().catch((e) => { app.innerHTML = '<div class="list-empty">Ошибка: ' + esc(e.message) + '</div>'; });

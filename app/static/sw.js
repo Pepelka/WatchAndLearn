@@ -1,4 +1,4 @@
-const CACHE_NAME = 'wl-shell-v3';
+const CACHE_NAME = 'wl-shell-v4';
 const SHELL = [
   '/static/app.css',
   '/static/app.js',
@@ -32,14 +32,17 @@ self.addEventListener('fetch', (event) => {
   // Кешируем только оболочку и статику; /api/* и HTML-страницы — всегда из сети.
   if (url.pathname.startsWith('/api/') || url.pathname === '/healthz' || url.pathname === '/sw.js') return;
   if (url.pathname.startsWith('/static/') || url.pathname === '/manifest.webmanifest') {
+    // Сеть-первым: новая версия подхватывается сразу, кеш — только офлайн-фолбэк.
     event.respondWith(
-      caches.match(req).then((cached) => cached || fetch(req).then((res) => {
-        if (res && res.ok) {
-          const copy = res.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
-        }
-        return res;
-      }))
+      fetch(req)
+        .then((res) => {
+          if (res && res.ok) {
+            const copy = res.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
+          }
+          return res;
+        })
+        .catch(() => caches.match(req).then((cached) => cached || Response.error()))
     );
     return;
   }
