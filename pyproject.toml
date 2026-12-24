@@ -1,0 +1,27 @@
+[project]
+name = "watchandlearn"
+version = "1.4.0"
+description = "Персональное mobile-first PWA для изучения английского и испанского по субтитрам (MVP v1.4)"
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi==0.125.0",
+    "starlette==0.50.0",
+    "pydantic==1.10.27",
+    "uvicorn==0.54.0",
+    "httpx==0.29.0",
+    "python-multipart==0.0.32",
+    "edge-tts==7.4.2",
+    "tzdata==2026.6",
+    "charset-normalizer==3.5.3",
+]
+
+[project.optional-dependencies]
+dev = ["pytest==9.2.0", "pytest-asyncio==1.5.0"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+filterwarnings = [
+    "ignore::DeprecationWarning:starlette.*",
+]

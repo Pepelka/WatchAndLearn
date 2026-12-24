@@ -1,0 +1,9 @@
+fastapi==0.125.0
+starlette==0.50.0
+pydantic==1.10.27
+uvicorn==0.54.0
+httpx==0.29.0
+python-multipart==0.0.32
+edge-tts==7.4.2
+tzdata==2026.6
+charset-normalizer==3.5.3

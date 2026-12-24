@@ -1,0 +1,30 @@
+services:
+  app:
+    build: .
+    image: watchandlearn:latest
+    container_name: watchandlearn
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DB_PATH: /data/db/app.sqlite3
+      AUDIO_DIR: /data/audio
+      BACKUP_DIR: /backup
+    # Порт слушаем только на localhost: наружу публикует `tailscale serve` (HTTPS), не роутер.
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - wl_db:/data/db
+      - wl_audio:/data/audio
+      - wl_backup:/backup
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+volumes:
+  wl_db:
+  wl_audio:
+  wl_backup:
