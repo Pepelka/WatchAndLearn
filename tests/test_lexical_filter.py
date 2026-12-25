@@ -204,6 +204,38 @@ def test_surface_top_and_lemma_aggregation():
     assert w.lemma == "run" and w.frequency == 3 and w.surface_top == "running"
 
 
+def test_possessive_s_folds_to_base_and_aggregates():
+    """Притяжательное `'s` сливается с базовым словом (subject's → subject), а сокращения — нет."""
+    tokens = [
+        tok("subject", "NOUN"),
+        tok("subject's", "NOUN", key="subject"),
+        tok("subject's", "NOUN", key="subject"),
+        tok("it's", "NOUN", key="it's"),
+        tok("mind", "NOUN"),
+    ]
+    res = build_lexicon(
+        ["x"], "en", zipf_cutoff=4.3,
+        analyze=lambda text, lang: tokens,
+        zipf_function=lambda l, g: 2.0,
+    )
+    by_lemma = {w.lemma: w for w in res.items}
+    assert "subject's" not in by_lemma
+    assert by_lemma["subject"].frequency == 3
+    assert by_lemma["subject"].surface_top == "subject"
+    assert by_lemma["it's"].frequency == 1
+    assert "it" not in by_lemma
+
+
+def test_possessive_s_with_heuristic_nlp_end_to_end():
+    """Без инъекции: HeuristicNlp даёт subject's → subject, it's остаётся it's."""
+    lines = ["The subject's mind is subtle, it's an art. The subject's prejudice."]
+    res = build_lexicon(lines, "en", zipf_cutoff=8.0)
+    by_lemma = {w.lemma: w for w in res.items}
+    assert "subject's" not in by_lemma and "subject" in by_lemma
+    assert by_lemma["subject"].frequency == 2
+    assert by_lemma["it's"].frequency == 1
+
+
 def test_fallback_analyzer_without_spacy():
     lines = ["The glacier was beautiful.", "I am running fast.", "Do not stop running now."]
     res = build_lexicon(lines, "en", zipf_cutoff=4.3)
@@ -323,3 +355,40 @@ def test_aliases_equivalent():
     c = filter_tokens_with_set(["x"], "en", known={"alpha"}, cards={"beta"}, **kwargs)
     assert b.funnel.kept == 0 and c.funnel.kept == 0 and b.funnel.known == 1 and b.funnel.cards == 1
     assert a.funnel.kept == 2
+
+
+def test_migration_003_folds_possessive_known_words(tmp_path):
+    from app.db import apply_migrations, connect
+
+    db = str(tmp_path / "t.sqlite3")
+    apply_migrations(db)
+    conn = connect(db)
+    try:
+        rows = [
+            ("en", "subject's", "known"),
+            ("en", "subject", "learning"),
+            ("en", "security's", "known"),
+            ("en", "it's", "known"),
+            ("en", "don't", "known"),
+            ("en", "let's", "known"),
+        ]
+        conn.executemany(
+            "INSERT INTO known_words (language, lemma, status) VALUES (?, ?, ?)", rows
+        )
+        conn.commit()
+        # Откатываем schema_migrations к 002 и применяем 003 заново на данных.
+        conn.execute("DELETE FROM schema_migrations WHERE version LIKE '003_%'")
+        conn.commit()
+        applied = apply_migrations(db)
+        assert applied == ["003_possessive_known_words"]
+        got = {
+            r["lemma"]: r["status"]
+            for r in conn.execute("SELECT lemma, status FROM known_words WHERE language='en'")
+        }
+        assert "subject's" not in got and "security's" not in got
+        assert got["subject"] == "learning"  # приоритет у более свежей записи
+        assert got["security"] == "known"
+        # Сокращения не тронуты.
+        assert got["it's"] == "known" and got["don't"] == "known" and got["let's"] == "known"
+    finally:
+        conn.close()

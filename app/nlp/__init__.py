@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from ..normalize import phrase_norm, word_key
+from ..normalize import is_possessive_s, phrase_norm, word_key
 
 _WORD_RE = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ]+(?:['’][A-Za-zÀ-ÖØ-öø-ÿ]+)*")
 
@@ -117,6 +117,20 @@ def _maybe_add_e(stem: str) -> str:
     return stem
 
 
+def _en_possessive_lemma(norm: str) -> str:
+    """Лемма притяжательной формы: subject's → subject, Charles's → charles, children's → child."""
+    if not is_possessive_s(norm):
+        return norm
+    stem = norm[:-2]
+    if not stem:
+        return norm
+    # Основа на -s (Charles, boss, bus, lens) — уже базовая форма;
+    # эвристика множественного числа испортила бы её (charles → charle).
+    if stem.endswith("s"):
+        return stem
+    return _en_lemma(stem)
+
+
 def _es_lemma(lower: str) -> str:
     # Консервативно: не трогаем клитики и слова с диакритикой на конце
     # (dámelo, decirme и т. п.), чтобы не слить их с инфинитивом.
@@ -184,7 +198,10 @@ class HeuristicNlp(BaseNlp):
                 is_proper = False
             lemma: str | None = None
             if lang == "en":
-                lemma = _en_lemma(norm)
+                if is_possessive_s(norm):
+                    lemma = _en_possessive_lemma(norm)  # subject's → subject, Charles's → charles
+                else:
+                    lemma = _en_lemma(norm)
             else:
                 lemma = _es_lemma(norm)
             key = word_key(norm, lemma)
@@ -227,14 +244,26 @@ class SpacyNlp(BaseNlp):
             is_proper = pos == "PROPN"
             lemma_raw = tok.lemma_
             lemma: str | None = None
+            candidate = ""
             if lemma_raw and lemma_raw.lower() != "-pron-":
+                candidate = phrase_norm(lemma_raw)
+            if lang == "en" and is_possessive_s(norm):
+                # Притяжательный 's сворачиваем к базовому слову (subject's → subject);
+                # spaCy может дать лемму как с апострофом, так и без него.
+                if candidate and "'" not in candidate and " " not in candidate:
+                    lemma = candidate
+                else:
+                    lemma = _en_possessive_lemma(norm)
+            elif candidate:
                 # EN-сокращения: не сворачиваем к основе (§1.3).
-                if lang == "en" and ("'" in norm or any(p in norm for p in ("n't", "'s", "'re", "'ve", "'ll", "'d", "'m"))):
+                if lang == "en" and (
+                    "'" in norm or any(p in norm for p in ("n't", "'re", "'ve", "'ll", "'d", "'m"))
+                ):
                     lemma = None
                 elif lang == "es" and _looks_like_clitic(norm):
                     lemma = None
                 else:
-                    lemma = phrase_norm(lemma_raw)
+                    lemma = candidate
             key = word_key(norm, lemma)
             ent_type = (tok.ent_type_ or "").upper()
             out.append(Token(raw, norm, key, pos, is_stop, is_proper, tok.like_num, is_interj, ent_type))

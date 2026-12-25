@@ -11,7 +11,7 @@ from pathlib import Path
 from ..config import Settings
 from ..db import utc_now
 from ..nlp import BaseNlp, Token
-from ..normalize import is_single_word, phrase_norm, word_key
+from ..normalize import is_possessive_s, is_single_word, phrase_norm, word_key
 from ..srs import (
     SrsCard,
     apply_rating,
@@ -279,6 +279,9 @@ def analyze_movie(conn: sqlite3.Connection, movie_id: int, nlp: BaseNlp) -> list
                 aggs[key] = agg
             agg.total += 1
             surf = tok.norm_surface if hasattr(tok, "norm_surface") else tok.norm
+            # Притяжательный 's показываем базовой формой (subject's → subject).
+            if is_possessive_s(surf):
+                surf = phrase_norm(surf[:-2]) or surf
             agg.surface_counts[surf] = agg.surface_counts.get(surf, 0) + 1
             if surf not in agg.first_seq or line["seq_num"] < agg.first_seq[surf]:
                 agg.first_seq[surf] = line["seq_num"]
@@ -486,11 +489,13 @@ def prewatch_word_for_learn(conn: sqlite3.Connection, movie_id: int, word: str, 
     for line in lines:
         tokens = nlp.analyze(line["text"], movie["language"])
         for i, tok in enumerate(tokens):
-            if tok.norm == key:
-                tokens_text = " ".join(t.text for t in tokens[max(0, i - 3) : i + 4])
+            if tok.norm == key or tok.key == key:
+                surface = tok.key or tok.norm
+                if is_possessive_s(surface):
+                    surface = phrase_norm(surface[:-2]) or surface
                 return PrewatchWord(
                     lemma=tok.key,
-                    surface_top=tok.norm,
+                    surface_top=surface,
                     frequency=1,
                     first_line_id=line["id"],
                     first_line_text=line["text"],

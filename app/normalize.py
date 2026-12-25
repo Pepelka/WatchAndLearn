@@ -9,6 +9,12 @@ _EDGE_PUNCT = ".,!?;:…¿¡«»“”„\"()[]{}—–-"
 _WS_RE = re.compile(r"\s+")
 # Частицы EN-сокращений, которые spaCy отщепляет от основы (§1.3).
 _EN_PARTICLES = {"n't", "'s", "'re", "'ve", "'ll", "'d", "'m"}
+# Основы, после которых `'s` — сокращение is/has/us, а не притяжательный падеж:
+# it's, that's, there's, he's, she's, let's, what's, who's, here's, where's…
+_EN_S_CONTRACTION_STEMS = {
+    "it", "that", "there", "what", "who", "he", "she", "let", "here",
+    "where", "when", "why", "how", "this",
+}
 _SMART_APOSTROPHES = {"\u2019": "'", "\u2018": "'", "\u02bc": "'"}
 
 
@@ -79,26 +85,51 @@ def glue_en_particles(tokens: list[str]) -> str:
     return out
 
 
+def is_possessive_s(norm: str) -> bool:
+    """True, если `norm` — притяжательная форма на `'s` (subject's, Charles's).
+
+    EN-сокращения (`it's`, `he's`, `that's`, `let's`, `don't`) посессивом не
+    считаются: по §1.3 они остаются отдельными `word_key`.
+    """
+    n = phrase_norm(norm)
+    if not n.endswith("'s") or len(n) <= 2 or " " in n:
+        return False
+    stem = n[:-2]
+    if not stem or "'" in stem:
+        return False
+    return stem not in _EN_S_CONTRACTION_STEMS
+
+
 def word_key(surface: str, lemma: str | None = None, *, tokens: list[str] | None = None) -> str:
     """word_key для word-карточки (§1.3): NFC + lower.
 
     - EN-сокращения остаются цельной сокращённой формой (`don't` ≠ `do`):
       частицы `n't`, `'s`, `'re`, `'ve`, `'ll`, `'d`, `'m` приклеиваются обратно;
+    - притяжательный `'s` сворачивается к базовой лемме (`subject's` → `subject`,
+      `Charles's` → `charles`), если лемма без апострофа;
     - пустая/недостоверная лемма → fallback `phrase_norm`;
     - диакритика сохраняется.
     """
     norm_surface = phrase_norm(surface)
+    norm_lemma = phrase_norm(lemma) if lemma else ""
+    lemma_ok = bool(norm_lemma) and " " not in norm_lemma and "'" not in norm_lemma
     if tokens:
         glued = phrase_norm(glue_en_particles(tokens))
-        # Если склейка дала форму с апострофом/частицей — это сокращение.
-        if any(p in glued for p in ("n't", "'s", "'re", "'ve", "'ll", "'d", "'m")):
+        if any(p in glued for p in ("n't", "'re", "'ve", "'ll", "'d", "'m")):
+            return glued
+        if "'s" in glued:
+            # Склейка дала форму с 's: сокращение или посессив.
+            if not is_possessive_s(glued):
+                return glued
+            if lemma_ok:
+                return norm_lemma
             return glued
     if "'" in norm_surface:
+        if is_possessive_s(norm_surface) and lemma_ok:
+            return norm_lemma
         # Поверхностная форма с апострофом (сокращение или 'cause/'em):
         # не сворачиваем к основе.
         return norm_surface
-    if lemma:
-        norm_lemma = phrase_norm(lemma)
-        if norm_lemma and " " not in norm_lemma:
-            return norm_lemma
+    if lemma_ok:
+        return norm_lemma
     return norm_surface

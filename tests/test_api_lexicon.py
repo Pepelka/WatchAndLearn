@@ -305,3 +305,32 @@ def test_imported_remote_movie_full_prewatch_flow(env):
     assert c.get(f"/movies/{movie['id']}/script").status_code == 200
     lex = c.get(f"/api/movies/{movie['id']}/lexicon").json()
     assert lex["total"] >= 1
+
+
+def test_prewatch_possessive_s_folds_to_base_word(env):
+    """В «До просмотра» subject's сворачивается в subject, а it's остаётся сокращением."""
+    c = env.client
+    srt = (
+        "1\n00:00:01,000 --> 00:00:03,000\nThe subject's mind can trace the idea.\n\n"
+        "2\n00:00:04,000 --> 00:00:06,000\nIt's really at the mercy of your subject's prejudice.\n"
+    ).encode("utf-8")
+    m = c.post(
+        "/api/movies/import",
+        files={"file": ("p.srt", srt, "text/plain")},
+        data={"language": "en", "title": "Possessive"},
+    ).json()
+    mid = m["id"]
+    c.put("/api/lexicon/prefs/en", json={"zipf_cutoff": 5.5})
+    lex = c.get(f"/api/movies/{mid}/lexicon").json()
+    lemmas = {it["lemma"]: it for it in lex["items"]}
+    assert "subject's" not in lemmas
+    assert lemmas["subject"]["frequency"] == 2
+    assert lemmas["subject"]["surface_top"] == "subject"
+    # Сокращение it's — отдельный word_key, не сворачивается к it.
+    assert "it's" in lemmas and "it" not in lemmas
+    # Цели «учить»/«знаю» с посессивной формой резолвятся в базовую лемму.
+    r = c.post(f"/api/movies/{mid}/words/subject%27s/known")
+    assert r.status_code == 200 and r.json()["lemma"] == "subject"
+    lex2 = c.get(f"/api/movies/{mid}/lexicon").json()
+    assert lex2["funnel"]["known"] == 1
+    assert all(it["lemma"] != "subject" for it in lex2["items"])

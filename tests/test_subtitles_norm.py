@@ -76,6 +76,37 @@ def test_word_key_regular_lemma():
     assert word_key("corriendo", lemma="correr") == "correr"
 
 
+def test_word_key_possessive_folds_to_base():
+    # Притяжательное 's сворачивается к базовой лемме (§1.3).
+    assert word_key("subject's", lemma="subject") == "subject"
+    assert word_key("Subject's", lemma="subject") == "subject"
+    assert word_key("Charles's", lemma="charles") == "charles"
+    assert word_key("subject's", lemma="subject", tokens=["subject", "'s"]) == "subject"
+    assert word_key("subject’s", lemma="subject") == "subject"
+    # Без леммы посессив остаётся поверхностной формой (fallback).
+    assert word_key("subject's") == "subject's"
+    # Сокращения с 's не путаются с посессивом.
+    assert word_key("it's", lemma="it") == "it's"
+    assert word_key("he's", lemma="he") == "he's"
+    assert word_key("that's", lemma="that") == "that's"
+    assert word_key("let's", lemma="let") == "let's"
+
+
+def test_en_nlp_possessive_vs_contraction():
+    from app.nlp import HeuristicNlp
+
+    nlp = HeuristicNlp()
+    toks = nlp.analyze("The subject's mind. It's a subtle art.", "en")
+    by_norm = {t.norm: t for t in toks}
+    assert by_norm["subject's"].key == "subject"
+    assert by_norm["it's"].key == "it's"
+    # Поверхностная форма сохраняется для отображения.
+    assert by_norm["subject's"].norm == "subject's"
+    # Имя собственное с -s не превращается в charle.
+    charles = nlp.analyze("Charles's car is red.", "en")[0]
+    assert charles.key == "charles"
+
+
 # ------------------------------------------------------------------ parser
 def test_parser_basic_srt():
     srt = (

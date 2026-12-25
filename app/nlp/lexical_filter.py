@@ -21,7 +21,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Iterable
 
 from ..nlp import BaseNlp, STOP_EN, STOP_ES, Token
-from ..normalize import phrase_norm
+from ..normalize import is_possessive_s, phrase_norm
 
 DEFAULT_ZIPF_CUTOFF: dict[str, float] = {"en": 4.3, "es": 4.6}
 ZIPF_MIN = 3.0
@@ -178,6 +178,14 @@ def _lemma_analysis(lines: Iterable[str], lang: str, analyze: AnalyzeFunction) -
             if tok.is_stop or tok.is_number or tok.is_interj:
                 continue
             lemma = phrase_norm(tok.key or tok.norm)
+            surface = tok.norm
+            # Притяжательный `'s` сворачиваем к базовому слову (`subject's` →
+            # `subject`), чтобы не учить форму с апострофом (§1.3).
+            if is_possessive_s(lemma):
+                lemma = phrase_norm(lemma[:-2]) or lemma
+                surface = lemma
+            elif is_possessive_s(surface):
+                surface = phrase_norm(surface[:-2]) or surface
             if not lemma or lemma in stop:
                 continue
             entry = aggs.get(lemma)
@@ -193,8 +201,8 @@ def _lemma_analysis(lines: Iterable[str], lang: str, analyze: AnalyzeFunction) -
                 }
                 aggs[lemma] = entry
             entry["frequency"] += 1
-            entry["surface_counts"][tok.norm] = entry["surface_counts"].get(tok.norm, 0) + 1
-            entry["surfaces_first"].setdefault(tok.norm, seq)
+            entry["surface_counts"][surface] = entry["surface_counts"].get(surface, 0) + 1
+            entry["surfaces_first"].setdefault(surface, seq)
             pos = "PROPN" if tok.is_proper else (tok.len_ or "NOUN").upper()
             entry["pos_counts"][pos] = entry["pos_counts"].get(pos, 0) + 1
             ent = (tok.ent_type or "").upper()
