@@ -93,6 +93,30 @@
     else toast('Озвучка пока не готова, попробуйте позже');
     return a || data;
   }
+  async function requestWordAudio(movieId, lemma, text) {
+    unlockAudio();
+    const base = '/api/movies/' + movieId + '/words/' + encodeURIComponent(lemma) + '/audio';
+    const surface = text || lemma;
+    let res = await fetch(base, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: surface }),
+    });
+    let data = await res.json();
+    if (res.status === 200 && data.audio_url) { playAudio(data.audio_url); return data; }
+    if (res.status !== 202) {
+      throw new Error((data && data.detail) || (data && data.error) || ('Ошибка ' + res.status));
+    }
+    toast('Генерируется озвучка…');
+    for (let i = 0; i < 12; i++) {
+      await sleep(1000);
+      res = await fetch(base + qs({ text: surface }));
+      data = await res.json();
+      if (res.status === 200 && data.audio_url) { playAudio(data.audio_url); return data; }
+      if (res.status !== 202) {
+        throw new Error((data && data.detail) || (data && data.error) || ('Ошибка ' + res.status));
+      }
+    }
+    throw new Error('Озвучка пока не готова, попробуйте позже');
+  }
 
   // ================================================================ MOVIES
   async function initMovies() {
@@ -306,7 +330,8 @@
         if (state.filter && state.zipf != null) params.zipf = state.zipf;
         const data = await api('/api/movies/' + movieId + '/prewatch' + qs(params));
         if (myReq !== state.requestId) { state.busy = false; return; }
-        const known = new Set(state.items.map((w) => w.lemma));
+        // При перезагрузке с нуля старые элементы уже не относятся к новой выдаче.
+        const known = reset ? new Set() : new Set(state.items.map((w) => w.lemma));
         const fresh = data.items.filter((w) => !known.has(w.lemma));
         state.items = reset ? fresh : state.items.concat(fresh);
         state.total = data.total;
@@ -316,7 +341,13 @@
           document.getElementById('pw-zipf-val').textContent = 'Zipf ≤ ' + Number(data.zipf_cutoff).toFixed(1);
         }
         renderList();
-      } catch (e) { toast(e.message, 4000); }
+      } catch (e) {
+        toast(e.message, 4000);
+        if (reset && !state.items.length) {
+          state.hasMore = false;
+          document.getElementById('pw-list').innerHTML = '<div class="list-empty">' + esc(e.message) + '</div>';
+        }
+      }
       state.busy = false;
     }
     let zipfTimer = null;
@@ -366,6 +397,7 @@
           state.items = state.items.filter((w) => lemmas.indexOf(w.lemma) < 0);
           state.busy = false;
           toast('Отмечено известными: ' + (res.added != null ? res.added : lemmas.length));
+          renderList();
           await loadPage(true);
         } catch (e) { toast(e.message, 4000); state.busy = false; }
         knowAllBtn.disabled = false;
@@ -374,7 +406,9 @@
     function renderList() {
       const list = document.getElementById('pw-list');
       if (!state.items.length) {
-        list.innerHTML = '<div class="list-empty">Новых слов для изучения нет</div>';
+        list.innerHTML = state.hasMore
+          ? '<div class="list-empty">Загрузка следующей группы…</div>'
+          : '<div class="list-empty">Новых слов для изучения нет</div>';
         document.getElementById('pw-more').classList.add('hidden');
         return;
       }
@@ -385,6 +419,7 @@
             (w.lemma_pos ? ' · ' + esc(w.lemma_pos) : '') +
             ' · ' + w.frequency + '×' +
             (w.zipf != null ? ' · zipf ' + Number(w.zipf).toFixed(1) : '') + '</div></div>' +
+          '<button type="button" class="audio-btn" data-act="say" title="Озвучить слово" aria-label="Озвучить слово">🔊</button>' +
           '<button class="primary" data-act="learn">Учить</button>' +
           '<button data-act="known">Знаю</button>' +
         '</div>').join('');
@@ -397,13 +432,30 @@
       const btn = ev.target.closest('button[data-act]');
       if (!btn) return;
       const row = btn.closest('.word-row');
+      if (!row) return;
       const lemma = row.dataset.lemma;
       const w = state.items.find((x) => x.lemma === lemma);
-      if (!w || state.busy) return;
+      if (!w) return;
+      const act = btn.dataset.act;
+      if (act === 'say') {
+        if (btn.dataset.busy === '1') return;
+        btn.dataset.busy = '1';
+        btn.disabled = true;
+        const label = btn.textContent;
+        btn.textContent = '…';
+        try {
+          await requestWordAudio(movieId, lemma, w.surface_top);
+        } catch (e) { toast(e.message, 4000); }
+        btn.disabled = false;
+        btn.dataset.busy = '';
+        btn.textContent = label;
+        return;
+      }
+      if (state.busy) return;
       state.busy = true;
       btn.disabled = true;
       try {
-        if (btn.dataset.act === 'known') {
+        if (act === 'known') {
           await api('/api/movies/' + movieId + '/words/' + encodeURIComponent(lemma) + '/known', { method: 'POST' });
           state.items = state.items.filter((x) => x.lemma !== lemma);
           renderList();
@@ -417,8 +469,13 @@
           else if (c.translation_status === 'pending') toast('Карточка создана, перевод можно повторить позже', 4000);
           else toast('Карточка создана, но перевод не получен (' + (c.translation_error || 'ошибка') + ')', 4500);
         }
-      } catch (e) { toast(e.message, 4000); }
-      state.busy = false;
+        state.busy = false;
+        // Все слова показанной группы отмечены — автоматически грузим следующую.
+        if (!state.items.length && state.hasMore) await loadPage(true);
+      } catch (e) {
+        toast(e.message, 4000);
+        state.busy = false;
+      }
     });
     loadMovie();
   }

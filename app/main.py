@@ -94,6 +94,8 @@ class AppState:
         self.subtitles_provider: SubtitleProvider = subtitles_provider or build_provider(settings)
         # (card_id, kind) с активной фоновой генерацией — защита от дублей задач.
         self.tts_inflight: set[tuple[int, str]] = set()
+        # Имена файлов озвучки слов «До просмотра» с активной генерацией.
+        self.tts_word_inflight: set[str] = set()
 
     def now(self) -> datetime:
         return self.clock()
@@ -285,6 +287,84 @@ def create_app(
                 _start_audio(state, conn, card["id"], kind, manual=False)
             except ApiError:
                 pass
+
+    def _word_audio_filename(state: AppState, language: str, text: str) -> str:
+        if language not in ("en", "es"):
+            raise ApiError(422, "invalid_language", "language должен быть en или es")
+        norm = phrase_norm(text)
+        if not norm:
+            raise ApiError(422, "empty_text", "Нужен текст слова")
+        return audio_filename(language, state.settings.voice_for(language), norm)
+
+    def _word_audio_unavailable() -> dict:
+        return {
+            "state": "unavailable",
+            "audio_url": None,
+            "pending": 0,
+            "error": "tts_unavailable",
+        }
+
+    def _word_audio_error(res: dict) -> dict:
+        """Тело ответа 503: недоступная озвучка + человекочитаемый `detail` для тоста."""
+        return {
+            **_word_audio_unavailable(),
+            "detail": "Озвучка недоступна",
+            "error": res.get("error", "tts_unavailable"),
+        }
+
+    def _start_word_audio(state: AppState, language: str, text: str) -> tuple[dict, int]:
+        """Озвучка отдельного слова из «До просмотра» (без записи в `card_audio`).
+
+        Использует тот же кеш `.mp3`, что и карточки: имя файла —
+        `audio_filename(language, voice, phrase_norm(text))`.
+        """
+        filename = _word_audio_filename(state, language, text)
+        norm = phrase_norm(text)
+        if state.tts.exists(filename):
+            return {
+                "state": "ready",
+                "audio_url": f"/api/audio/{filename}",
+                "pending": 0,
+            }, 200
+        if state.tts.engine is None:
+            return _word_audio_unavailable(), 503
+        started = False
+        if filename not in state.tts_word_inflight:
+            state.tts_word_inflight.add(filename)
+
+            def on_done(ok: bool, err: str | None) -> None:
+                state.tts_word_inflight.discard(filename)
+
+            try:
+                state.tts.spawn(norm, language, filename, on_done)
+                started = True
+            except TtsError:
+                state.tts_word_inflight.discard(filename)
+                return _word_audio_unavailable(), 503
+        return {
+            "state": "pending",
+            "audio_url": None,
+            "pending": 1,
+            "background": started,
+        }, 202
+
+    def _word_audio_status(state: AppState, language: str, text: str) -> tuple[dict, int]:
+        """Статус озвучки слова без запуска новой генерации (для опроса с клиента)."""
+        filename = _word_audio_filename(state, language, text)
+        if state.tts.exists(filename):
+            return {
+                "state": "ready",
+                "audio_url": f"/api/audio/{filename}",
+                "pending": 0,
+            }, 200
+        if state.tts.engine is None:
+            return _word_audio_unavailable(), 503
+        return {
+            "state": "pending",
+            "audio_url": None,
+            "pending": 1,
+            "background": False,
+        }, 202
 
     # ------------------------------------------------------------ healthz
     @app.get("/healthz")
@@ -618,6 +698,50 @@ def create_app(
             {"kind": kind, "audio_url": None, "pending": 1, "attempts": res["attempts"]},
             status_code=202,
         )
+
+    def _resolve_word_audio_text(conn, state: AppState, movie_id: int, lemma: str, body) -> tuple[dict, str]:
+        """Возвращает (movie, текст для озвучки): из тела `{text}` или `surface_top` слова."""
+        movie = get_movie(conn, movie_id)
+        text = ""
+        if isinstance(body, dict) and "text" in body:
+            text = str(body.get("text") or "").strip()
+            if not text:
+                raise ApiError(422, "empty_text", "Нужен текст слова")
+        if not text:
+            try:
+                text = prewatch_word_for_learn(conn, movie_id, lemma, state.nlp).surface_top
+            except ApiError:
+                text = lemma
+        return movie, text
+
+    @app.post("/api/movies/{movie_id}/words/{lemma:path}/audio")
+    async def api_word_audio(movie_id: int, lemma: str, request: Request, body: dict | None = None):
+        """Озвучка слова в «До просмотра» (иконка 🔊 рядом с словом).
+
+        Тело необязательно: `{text: "surface"}` (клиент передаёт `surface_top`,
+        чтобы не пересчитывать анализ фильма) или пустое — тогда берётся
+        `surface_top` слова из фильма. Ответ: `200 {state:'ready', audio_url}`,
+        `202 {state:'pending', pending:1}` или `503 {error:'tts_unavailable'}`.
+        """
+        state = st(request)
+        with db_conn(state) as conn:
+            movie, text = _resolve_word_audio_text(conn, state, movie_id, lemma, body)
+            res, status_code = _start_word_audio(state, movie["language"], text)
+        if status_code == 503:
+            return JSONResponse(_word_audio_error(res), status_code=503)
+        return JSONResponse(res, status_code=status_code)
+
+    @app.get("/api/movies/{movie_id}/words/{lemma:path}/audio")
+    async def api_word_audio_status(movie_id: int, lemma: str, request: Request, text: str | None = None):
+        """Статус озвучки слова (для опроса готовности без запуска синтеза)."""
+        state = st(request)
+        body = {"text": text} if text else None
+        with db_conn(state) as conn:
+            movie, resolved = _resolve_word_audio_text(conn, state, movie_id, lemma, body)
+            res, status_code = _word_audio_status(state, movie["language"], resolved)
+        if status_code == 503:
+            return JSONResponse(_word_audio_error(res), status_code=503)
+        return JSONResponse(res, status_code=status_code)
 
     # -------------------------------------------------------------- cards
     @app.get("/api/cards")

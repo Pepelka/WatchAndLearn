@@ -1,4 +1,4 @@
-const CACHE_NAME = 'wl-shell-v4';
+const CACHE_NAME = 'wl-shell-v5';
 const SHELL = [
   '/static/app.css',
   '/static/app.js',

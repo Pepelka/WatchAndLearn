@@ -348,3 +348,71 @@ def test_card_json_audio_block_defaults_and_pending(env):
     assert c.get("/api/cards?audio_pending=1").json()["total"] == 0
     full = c.get(f"/api/cards/{cid}").json()
     assert full["audio"]["phrase"]["audio_url"] == f"/api/audio/{mk(env, 'running')}"
+
+
+# ------------------------------------------------------------------ озвучка слова «До просмотра»
+def test_prewatch_word_audio_generates_then_serves_and_reuses(env):
+    c = env.client
+    m = import_simple(c, watched=0)
+    mid = m["id"]
+    word_path = f"/api/movies/{mid}/words/run/audio"
+
+    # GET-статус до генерации: pending, синтез не запускается.
+    r = c.get(word_path, params={"text": "running"})
+    assert r.status_code == 202, r.text
+    assert r.json() == {"state": "pending", "audio_url": None, "pending": 1, "background": False}
+    assert env.tts.calls == []
+
+    # POST без тела берёт surface_top слова из фильма ("running").
+    r = c.post(word_path)
+    assert r.status_code == 202, r.text
+    assert r.json() == {"state": "pending", "audio_url": None, "pending": 1, "background": True}
+    expected = audio_filename("en", env.settings.voice_for("en"), "running")
+    assert wait_until(lambda: env.state.tts.exists(expected), timeout=5)
+    assert env.tts.calls == [("running", "en", env.settings.tts_voice_en)]
+
+    # Повторный POST и GET видят готовый файл и не синтезируют заново.
+    r = c.post(word_path)
+    assert r.status_code == 200, r.text
+    assert r.json() == {"state": "ready", "audio_url": f"/api/audio/{expected}", "pending": 0}
+    r = c.get(word_path, params={"text": "running"})
+    assert r.status_code == 200 and r.json()["audio_url"] == f"/api/audio/{expected}"
+    assert len(env.tts.calls) == 1
+    assert (Path(env.settings.audio_dir) / expected).is_file()
+
+    # Файл раздаётся с теми же заголовками, что и аудио карточек.
+    audio = c.get(f"/api/audio/{expected}")
+    assert audio.status_code == 200
+    assert audio.headers["content-type"].startswith("audio/mpeg")
+    assert audio.headers["cache-control"] == "public, max-age=31536000, immutable"
+    # Озвучка слова не создаёт строк card_audio.
+    conn = sqlite3.connect(env.settings.db_path)
+    assert conn.execute("SELECT COUNT(*) FROM card_audio").fetchone()[0] == 0
+    conn.close()
+
+
+def test_prewatch_word_audio_validation_and_unavailable(env):
+    c = env.client
+    m = import_simple(c, watched=0)
+    # Неизвестный фильм — 404; явно пустой text — 422; text из одних знаков — 422.
+    assert c.post("/api/movies/9999/words/run/audio").status_code == 404
+    assert c.get("/api/movies/9999/words/run/audio").status_code == 404
+    r = c.post(f"/api/movies/{m['id']}/words/run/audio", json={"text": "   "})
+    assert r.status_code == 422 and r.json()["error_code"] == "empty_text"
+    r = c.get(f"/api/movies/{m['id']}/words/run/audio", params={"text": "  "})
+    assert r.status_code == 422 and r.json()["error_code"] == "empty_text"
+    assert env.tts.calls == []
+
+    # TTS выключен (движка нет): 503 с понятным error_code/detail, синтез не запускается.
+    orig_engine = env.state.tts.engine
+    env.state.tts.engine = None
+    try:
+        for method in ("post", "get"):
+            r = getattr(c, method)(f"/api/movies/{m['id']}/words/run/audio")
+            assert r.status_code == 503, r.text
+            body = r.json()
+            assert body["error"] == "tts_unavailable" and body["state"] == "unavailable"
+            assert body["detail"] == "Озвучка недоступна"
+        assert env.tts.calls == []
+    finally:
+        env.state.tts.engine = orig_engine
